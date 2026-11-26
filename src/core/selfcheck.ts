@@ -6,7 +6,11 @@
  * 4. 同一小节多组改动，最后提交者胜；
  * 5. 静音 / 解除静音的相位连续性，另一声部不受影响；
  * 6. 停止后无残留声音；
- * 7. 确定性随机“乱序操作”模糊校验：任意时刻提交 / 静音，
+ * 7. 卡顿恢复：主线程停摆（时钟前跳）后沿用原时间轴续拍 —— 小节号 / 拍点
+ *    对齐当前位置，错过的拍跳过，未静音声部从原定下一拍接上，每拍只响一次；
+ * 8. 跨过卡顿的已提交换拍照原定小节生效；恢复后提交仍按原时间轴的
+ *    下一小节首拍判断 100ms 余量；
+ * 9. 确定性随机“乱序操作”模糊校验：任意时刻提交 / 静音 / 时钟前跳，
  *    最终有效排程必须与独立预言机计算的网格完全一致，
  *    且不存在重复拍、被取消的未来拍不会鸣响。
  *
@@ -61,6 +65,17 @@ class Harness {
       this.collect();
       if (++guard > 1_000_000) throw new Error('advanceTo guard overflow');
     }
+  }
+
+  /**
+   * 模拟主线程卡顿：时钟一次性前跳到 target（期间不 sync，预排拍声照常播完），
+   * 页面恢复后才补一次 sync —— 与浏览器里 setInterval / rAF 恢复触发的路径一致。
+   */
+  jumpTo(target: number): void {
+    assert(target >= this.out.t, 'jumpTo 只能向前');
+    this.out.t = target;
+    this.engine.sync();
+    this.collect();
   }
 
   submit(p: Pattern): SubmitResult {
@@ -321,7 +336,196 @@ function checkStopCancelsFuture(): void {
   assert(remaining.length === 0, `停止后不应残留有效排程，剩余 ${remaining.length}`);
 }
 
+// ---- 卡顿恢复 ---------------------------------------------------------
+
+function checkFreezeRecoveryKeepsTimeline(): void {
+  const h = new Harness();
+  h.start({ barDuration: 1, beats: [3, 2] }); // bar0 @0.1，每小节 1s
+  h.advanceTo(1.35); // 正常播进 bar1
+
+  // 卡顿约 6 秒：预排的 bar1..bar3 全部播完，恢复时已在原时间轴的 bar7 中段。
+  const hitsBefore = h.out.hits.length;
+  const recoveriesBefore = h.engine.gapRecoveries;
+  assert(recoveriesBefore === 0, '正常播放不应触发重建');
+  h.jumpTo(7.45);
+  assert(h.engine.gapRecoveries === recoveriesBefore + 1, '预排耗尽后恢复应触发一次时间轴重建');
+
+  // 小节号 / 拍点高亮直接对齐原时间轴上的当前位置，而不是另起首拍。
+  const view = h.engine.getView();
+  assert(view !== null, '恢复后应能取到视图');
+  assert(view.currentBarIndex === 7, `恢复后应落在原时间轴的 bar7，实际 bar${view.currentBarIndex}`);
+  assert(approx(view.barStart, 7.1), `bar7 首拍应仍是 7.1，实际 ${view.barStart}`);
+  // A 声部 3 拍：7.1 / 7.4333 / 7.7667；now=7.45 → 高亮第 2 拍（index 1）。
+  assert(view.activeBeat[0] === 1, `A 高亮应对齐当前位置（第 2 拍），实际 ${view.activeBeat[0]}`);
+
+  // 错过的拍跳过：bar7 的 A 只补排 7.7667，B 只补排 7.6；7.1 / 7.4333 不补、不重响。
+  const a7 = h.activeHitsOfBar(7, 0).map((x) => x.time);
+  assert(a7.length === 1 && approx(a7[0], 7.1 + 2 / 3), `bar7 A 应只补排下一拍，实际 ${a7}`);
+  const b7 = h.activeHitsOfBar(7, 1).map((x) => x.time);
+  assert(b7.length === 1 && approx(b7[0], 7.6), `bar7 B 应只补排下一拍，实际 ${b7}`);
+
+  // 完全错过的小节（bar4..bar6）一拍都不补。
+  for (const i of [4, 5, 6]) {
+    assert(h.hitsOfBar(i).length === 0, `bar${i} 已整体错过，不应补排任何拍`);
+  }
+  // 恢复后新排的拍全部不早于恢复时刻。
+  const late = h.out.hits.slice(hitsBefore).filter((x) => x.time < 7.45 - EPS);
+  assert(late.length === 0, `恢复后不应补排已错过的拍: ${late.map((x) => x.time)}`);
+
+  // 后续小节回到原网格完整排程。
+  h.advanceTo(9.6);
+  expectGrid(h, 8, 8.1, 1, [3, 2]);
+  expectGrid(h, 9, 9.1, 1, [3, 2]);
+
+  // 每拍只响一次：恢复前已响的拍与恢复后补排的拍互不重叠。
+  assertNoDuplicateActive(h);
+  const sounded = new Set<string>();
+  for (const hit of h.out.hits) {
+    const o = h.outcomes.get(hit.id);
+    if (!o?.sounded) continue;
+    const key = `${hit.voice}@${hit.time.toFixed(6)}`;
+    assert(!sounded.has(key), `同一拍响了两次: ${key}`);
+    sounded.add(key);
+  }
+}
+
+function checkFreezeRecoveryKeepsCommittedChange(): void {
+  const h = new Harness();
+  h.start({ barDuration: 2, beats: [2, 2] }); // bar0 @0.1
+  h.advanceTo(0.5);
+  const r = h.submit({ barDuration: 1, beats: [5, 4] }); // lead 1.6s → 定在 bar1
+  assert(r.targetBarIndex === 1, '提交应定在 bar1');
+
+  // 卡顿跨过换拍点：bar1..bar3 在停摆期间按新参数播完，恢复时已在 bar4 中段。
+  // 原时间轴：bar0 [0.1,2.1) 2s；bar1 起 1s 小节 → bar4 @5.1。
+  h.jumpTo(5.32);
+
+  const view = h.engine.getView();
+  assert(view !== null && view.currentBarIndex === 4, `恢复后应在 bar4，实际 ${view?.currentBarIndex}`);
+  assert(approx(view.barStart, 5.1), `bar4 首拍应仍是 5.1，实际 ${view.barStart}`);
+  assert(
+    view.pattern.barDuration === 1 && view.pattern.beats[0] === 5 && view.pattern.beats[1] === 4,
+    '卡顿前提交的换拍应在原定小节生效并延续到当前',
+  );
+
+  // bar1 的拍在卡顿期间已按新参数（5:4 / 1s）在原定时刻响过 —— 换拍没有因卡顿丢失。
+  expectGrid(h, 1, 2.1, 1, [5, 4]);
+
+  // bar4 当前小节：A 拍 5.1/5.3/5.5/5.7/5.9，恢复于 5.32 → 只补排 5.5/5.7/5.9。
+  const a4 = h.activeHitsOfBar(4, 0).map((x) => x.time);
+  assert(a4.length === 3 && approx(a4[0], 5.5) && approx(a4[2], 5.9), `bar4 A 应只补排未播拍，实际 ${a4}`);
+  const b4 = h.activeHitsOfBar(4, 1).map((x) => x.time);
+  assert(b4.length === 3 && approx(b4[0], 5.35) && approx(b4[2], 5.85), `bar4 B 应只补排未播拍，实际 ${b4}`);
+
+  h.advanceTo(8.2);
+  expectGrid(h, 5, 6.1, 1, [5, 4]);
+  expectGrid(h, 6, 7.1, 1, [5, 4]);
+  assertNoDuplicateActive(h);
+  assertCancelledFuturesNeverSound(h);
+}
+
+function checkSubmitAfterFreezeUsesOriginalTimeline(): void {
+  // 恢复后提交：100ms 余量必须按原时间轴的下一小节首拍判断。
+  const h = new Harness();
+  h.start({ barDuration: 2, beats: [2, 2] }); // bar0 @0.1 → bar3 [6.1,8.1)，bar4 @8.1
+  h.advanceTo(0.3);
+  h.jumpTo(8.0); // 恢复到 bar3 内，距原时间轴 bar4 首拍恰好 100ms
+  const r = h.submit({ barDuration: 1.5, beats: [4, 3] });
+  assert(!r.deferred, `余量恰好 100ms 应可换，实际 lead=${r.leadToNext}`);
+  assert(r.targetBarIndex === 4, `应定在原时间轴的 bar4，实际 bar${r.targetBarIndex}`);
+  h.advanceTo(11.2);
+  expectGrid(h, 4, 8.1, 1.5, [4, 3]); // 首拍时刻仍是原网格的 8.1
+  expectGrid(h, 5, 9.6, 1.5,  [4, 3]);
+  assertNoDuplicateActive(h);
+
+  // 95ms 情形：恢复到距下一首拍 95ms，应再等一小节。
+  const h2 = new Harness();
+  h2.start({ barDuration: 2, beats: [2, 2] });
+  h2.advanceTo(0.3);
+  h2.jumpTo(8.005); // lead 0.095 < 0.1
+  const r2 = h2.submit({ barDuration: 1.5, beats: [4, 3] });
+  assert(r2.deferred, '95ms 应推迟到下下小节');
+  assert(r2.targetBarIndex === 5, `应定在 bar5，实际 ${r2.targetBarIndex}`);
+  h2.advanceTo(13.2);
+  expectGrid(h2, 4, 8.1, 2, [2, 2]); // bar4 保持旧参数
+  expectGrid(h2, 5, 10.1, 1.5, [4, 3]); // bar5 换新，首拍仍在原网格
+  assertNoDuplicateActive(h2);
+  assertCancelledFuturesNeverSound(h2);
+}
+
+function checkFreezeRecoveryMuteResume(): void {
+  const h = new Harness();
+  h.start({ barDuration: 1, beats: [4, 2] }); // bar0 @0.1，A 每 0.25s 一拍
+  h.advanceTo(0.4);
+  h.mute(0, true);
+
+  // 卡顿 5 秒，恢复时 A 仍在静音：排程应照常补上（相位不中断），只是不可闻。
+  h.jumpTo(5.5); // bar5 [5.1,6.1)
+  const view = h.engine.getView();
+  assert(view !== null && view.currentBarIndex === 5, `恢复后应在 bar5，实际 ${view?.currentBarIndex}`);
+
+  // A 在 bar5 的拍 5.1/5.35/5.6/5.85：恢复于 5.5 → 补排 5.6/5.85（静音但仍排程）。
+  const a5 = h.activeHitsOfBar(5, 0).map((x) => x.time);
+  assert(a5.length === 2 && approx(a5[0], 5.6) && approx(a5[1], 5.85), `静音中 A 的未来拍应照常补排，实际 ${a5}`);
+
+  // 恢复后解除静音：A 从原定的下一拍（5.6）接上，且可闻。
+  h.mute(0, false);
+  h.advanceTo(6.3);
+  const audibleA = h.out.hits
+    .filter((x) => {
+      const o = h.outcomes.get(x.id);
+      return x.voice === 0 && o?.sounded && o.audible;
+    })
+    .map((x) => Number(x.time.toFixed(2)));
+  assert(audibleA.includes(5.6), '解除静音后 A 应接回原定的 5.6 拍');
+  assert(
+    !audibleA.some((t) => t > 0.4 + EPS && t < 5.5),
+    '静音 / 卡顿期间 A 不应有可闻拍',
+  );
+
+  // B 全程未静音：卡顿前已排程的拍响过，恢复后从原定下一拍（5.6）接上。
+  const audibleB = h.out.hits
+    .filter((x) => {
+      const o = h.outcomes.get(x.id);
+      return x.voice === 1 && o?.sounded && o.audible;
+    })
+    .map((x) => x.time);
+  assert(audibleB.some((t) => approx(t, 5.6)), 'B 应从原定的 5.6 拍接上');
+  assertNoDuplicateActive(h);
+}
+
 // ---- 公共不变量 -------------------------------------------------------
+
+/**
+ * 卡顿落点小节的网格核对：有效拍必须恰好等于网格上“不早于恢复时刻”的拍
+ * （恢复点之前的拍已错过，既不应补排也不应重响）。
+ */
+function expectGridAfter(
+  h: Harness,
+  barIndex: number,
+  barStart: number,
+  duration: number,
+  counts: [number, number],
+  notBefore: number,
+): void {
+  ([0, 1] as VoiceId[]).forEach((voice) => {
+    const n = counts[voice];
+    const step = duration / n;
+    const expected: number[] = [];
+    for (let j = 0; j < n; j++) {
+      const t = barStart + j * step;
+      if (t >= notBefore - 1e-6) expected.push(t);
+    }
+    const actual = h.activeHitsOfBar(barIndex, voice).map((x) => x.time);
+    assert(
+      actual.length === expected.length &&
+        actual.every((t, k) => approx(t, expected[k], 1e-6)),
+      `bar ${barIndex} voice ${voice}: 恢复后拍点应为 [${expected
+        .map((x) => x.toFixed(3))
+        .join(', ')}]，实际 [${actual.map((x) => x.toFixed(3)).join(', ')}]`,
+    );
+  });
+}
 
 function assertNoDuplicateActive(h: Harness): void {
   const seen = new Set<string>();
@@ -371,20 +575,30 @@ function checkFuzz(seed: number): void {
   const initial = randomPattern(rand);
   h.start(initial);
 
-  // 随机脚本：在 ~14 虚拟秒内随机推进、提交、静音切换。
+  // 随机脚本：在 ~26 虚拟秒内随机推进、提交、静音切换、时钟前跳（卡顿）。
   let t = 0;
-  const horizon = 14;
+  const horizon = 26;
+  /** 触发了时间轴重建的卡顿落点时刻（恢复点）。 */
+  const gapLandings: number[] = [];
   while (t < horizon) {
     const dt = 0.04 + rand() * 0.9;
     t = Math.min(horizon, t + dt);
     h.advanceTo(t);
 
     const roll = rand();
-    if (roll < 0.55) {
+    if (roll < 0.5) {
       h.submit(randomPattern(rand));
-    } else if (roll < 0.7) {
+    } else if (roll < 0.62) {
       const voice = (rand() < 0.5 ? 0 : 1) as VoiceId;
       h.mute(voice, !h.engine.muted[voice]);
+    } else if (roll < 0.7) {
+      // 模拟主线程卡顿：时钟直接前跳（期间不 sync）。普通跳可能仍有预排剩余；
+      // 深跳超过 3 个最长小节（12s），必然耗尽全部预排、触发时间轴重建。
+      const span = rand() < 0.5 ? 2.5 + rand() * 6 : 12.5 + rand() * 3.5;
+      const before = h.engine.gapRecoveries;
+      t = Math.min(horizon, t + span);
+      h.jumpTo(t);
+      if (h.engine.gapRecoveries > before) gapLandings.push(t);
     }
   }
   h.advanceTo(horizon + 0.3);
@@ -412,11 +626,28 @@ function checkFuzz(seed: number): void {
     cursor += effective(i).barDuration;
   }
 
+  // 卡顿落点小节：恢复时刻之前的拍被跳过，该小节只核对恢复点之后的拍。
+  const landingBars = new Map<number, number>();
+  for (const land of gapLandings) {
+    for (let i = 0; i <= maxBar; i++) {
+      const s = starts.get(i)!;
+      if (s <= land && land < s + effective(i).barDuration) {
+        landingBars.set(i, land);
+        break;
+      }
+    }
+  }
+
   for (const i of barIndices) {
     const p = effective(i);
     const start = starts.get(i);
     assert(start !== undefined, `预言机缺少 bar ${i} 起点`);
-    expectGrid(h, i, start, p.barDuration, p.beats);
+    const land = landingBars.get(i);
+    if (land === undefined) {
+      expectGrid(h, i, start, p.barDuration, p.beats);
+    } else {
+      expectGridAfter(h, i, start, p.barDuration, p.beats, land);
+    }
   }
 
   assertNoDuplicateActive(h);
@@ -434,6 +665,10 @@ export function runSelfChecks(): CheckResult[] {
     ['同小节多组改动：最后提交者胜', checkLastWriteWinsSameBar],
     ['静音连续性：相位不停、解除接原拍、B 照常', checkMuteContinuity],
     ['停止：取消全部未响排程并静音总线', checkStopCancelsFuture],
+    ['卡顿恢复：沿用原时间轴，小节号 / 拍点对齐，错过的拍跳过', checkFreezeRecoveryKeepsTimeline],
+    ['卡顿恢复：跨过卡顿的已提交换拍照原定小节生效', checkFreezeRecoveryKeepsCommittedChange],
+    ['卡顿恢复后提交：仍按原时间轴下一小节首拍判断 100ms', checkSubmitAfterFreezeUsesOriginalTimeline],
+    ['卡顿恢复：静音声部相位不中断，解除后接原定下一拍', checkFreezeRecoveryMuteResume],
   ];
 
   const results: CheckResult[] = syncCases.map(([name, fn]) => {

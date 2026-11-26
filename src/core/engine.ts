@@ -15,6 +15,13 @@
  *
  * 静音：引擎始终为两个声部排程全部拍点，静音只是输出层增益为 0。
  * 所以解除静音时，声部自然落在“它原来的下一拍”上，相位从未中断。
+ *
+ * 卡顿恢复：主线程停摆（长任务 / 后台节流 / GC）期间 Web Audio 时钟仍在走，
+ * 预排的小节可能全部播完。恢复时不另起时间轴 —— 以第 0 小节首拍为锚点，
+ * 沿原网格（各小节实际时长 + commits 表）快进到包含当前时刻的小节并重建：
+ * 错过的整小节与拍点直接跳过，已提交的换拍在原定小节照常生效，
+ * 未静音声部从原定的下一拍接上，每拍只响一次；小节号与拍点高亮因此
+ * 始终对齐原时间轴上的真实位置。
  */
 
 import {
@@ -25,6 +32,9 @@ import {
   type VoiceId,
 } from './pattern';
 import type { AudioOutput, HitToken } from './output';
+
+/** 时间比较容差：浮点累计下“恰好落在边界”的拍点不应被误判为错过。 */
+const TIME_EPS = 1e-9;
 
 interface PlannedBar {
   index: number;
@@ -88,8 +98,10 @@ export class PolyrhythmEngine {
   private readonly commits = new Map<number, Pattern>();
   private running = false;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private greatestBarIndex = 0;
-  private lastStandingPattern: Pattern = clampPattern(null);
+  /** 原时间轴锚点：第 0 小节的首拍时刻与节奏（卡顿恢复时据此重建）。 */
+  private barZero: { start: number; pattern: Pattern } | null = null;
+  /** 诊断：卡顿恢复（时间轴重建）发生的次数，供自检 / 冒烟核对。 */
+  private gapRecoveryCount = 0;
 
   constructor(output: AudioOutput, options: EngineOptions = {}) {
     this.output = output;
@@ -102,14 +114,18 @@ export class PolyrhythmEngine {
     return this.running;
   }
 
+  /** 卡顿恢复（时间轴重建）累计次数；正常播放时恒为 0。 */
+  get gapRecoveries(): number {
+    return this.gapRecoveryCount;
+  }
+
   /** 开始循环。initial 为第 0 小节使用的节奏。 */
   start(initial: Partial<Pattern>): void {
     if (this.running) return;
     const pattern = clampPattern(initial);
-    this.lastStandingPattern = pattern;
     this.bars = [];
     this.commits.clear();
-    this.greatestBarIndex = 0;
+    this.gapRecoveryCount = 0;
 
     // 确保 AudioContext 在用户手势中被唤醒 / 恢复，总线解除静音。
     this.output.restoreTransport();
@@ -118,6 +134,7 @@ export class PolyrhythmEngine {
 
     const t0 = this.output.now() + this.startDelay;
     this.commits.set(0, pattern);
+    this.barZero = { start: t0, pattern };
     this.bars.push(this.createBar(0, t0, pattern));
     this.running = true;
 
@@ -198,13 +215,10 @@ export class PolyrhythmEngine {
       this.bars.shift();
     }
 
-    // 防御性分支：时钟大幅跳变（如系统挂起很久）导致所有规划小节都过去。
-    // 正常前向播放 + 预排两小节时不会走到。
+    // 卡顿恢复：主线程停摆期间音频时钟仍在推进，预排小节可能已全部播完。
+    // 不另起首拍 —— 沿原时间轴找到包含 now 的小节并重建，错过的拍跳过。
     if (this.bars.length === 0) {
-      const index = this.greatestBarIndex + 1;
-      const start = now + 0.08;
-      this.greatestBarIndex = index;
-      this.bars.push(this.createBar(index, start, this.lastStandingPattern));
+      this.rebuildCurrentBarFromTimeline(now);
     }
 
     const headIndex = this.bars[0].index;
@@ -256,10 +270,43 @@ export class PolyrhythmEngine {
 
   // ---- 内部实现 -------------------------------------------------------
 
-  private createBar(index: number, start: number, pattern: Pattern): PlannedBar {
-    this.greatestBarIndex = Math.max(this.greatestBarIndex, index);
-    this.lastStandingPattern = pattern;
+  /**
+   * 卡顿恢复：所有预排小节都在停摆期间播完时，沿原时间轴
+   * （第 0 小节首拍 + 各小节实际时长 + commits 表）找到包含 now 的小节并重建。
+   * 只有时刻不早于 now 的拍点会被排程：错过的拍跳过，不补响、不重响，
+   * 未静音声部从原定的下一拍接上；途经小节的已提交换拍照旧生效。
+   */
+  private rebuildCurrentBarFromTimeline(now: number): void {
+    const anchor = this.barZero;
+    if (!anchor) throw new Error('Timeline anchor missing: start() not completed');
 
+    let index = 0;
+    let start = anchor.start;
+    let pattern = this.commits.get(0) ?? anchor.pattern;
+
+    // 逐小节快进，跨过完全错过的部分；commits 里途经小节的换拍依次生效。
+    let guard = 0;
+    while (start + pattern.barDuration <= now) {
+      start += pattern.barDuration;
+      index += 1;
+      pattern = this.commits.get(index) ?? pattern;
+      if (++guard > 5_000_000) throw new Error('Timeline rebuild overflow');
+    }
+
+    this.gapRecoveryCount += 1;
+    this.bars.push(this.createBar(index, start, pattern, now));
+  }
+
+  /**
+   * 规划一个完整小节。notBefore 用于卡顿恢复：时刻早于它的拍点视为已错过，
+   * 直接跳过不排程（正常规划用默认值，全小节拍点照排）。
+   */
+  private createBar(
+    index: number,
+    start: number,
+    pattern: Pattern,
+    notBefore = Number.NEGATIVE_INFINITY,
+  ): PlannedBar {
     const bar: PlannedBar = {
       index,
       start,
@@ -272,6 +319,8 @@ export class PolyrhythmEngine {
       const step = pattern.barDuration / count;
       for (let j = 0; j < count; j++) {
         const time = start + j * step;
+        // 卡顿恢复重建时：错过的拍跳过，保证每拍至多响一次。
+        if (time < notBefore - TIME_EPS) continue;
         const token = this.output.scheduleHit({
           time,
           voice,

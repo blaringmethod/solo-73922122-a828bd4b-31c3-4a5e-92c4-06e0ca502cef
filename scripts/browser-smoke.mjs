@@ -3,10 +3,12 @@
  * 前置：npm run preview 已在 http://localhost:4173 提供构建产物。
  *
  * 验证：
- *  A. /?selftest=1 中跑通全部核心时序场景（含换拍 / 临界 / 静音 / 模糊校验）；
+ *  A. /?selftest=1 中跑通全部核心时序场景（含换拍 / 临界 / 静音 / 卡顿恢复 / 模糊校验）；
  *  B. 主演示页：开始 → 拍点随时间推进 → 提交换拍在小节边界生效 →
  *     静音 / 解除 → 停止，全程无页面报错；
- *  C. 截图到 artifacts/ 供人工查看。
+ *  C. 卡顿恢复：主线程忙等 6 秒模拟停摆，预排播完后恢复 —— 小节号沿用
+ *     原时间轴、小节首拍对齐原网格、两声部恢复发声；
+ *  D. 截图到 artifacts/ 供人工查看。
  */
 import { chromium } from 'playwright';
 import { mkdirSync } from 'node:fs';
@@ -251,6 +253,93 @@ const restartLevels = await page.evaluate(
     }),
 );
 check('停止后再次开始，两声部恢复发声', restartLevels.a > 0.03 && restartLevels.b > 0.03, JSON.stringify(restartLevels));
+await page.click('#playBtn');
+await page.waitForFunction(() => window.__polyrhythm.engine.isRunning() === false, null, {
+  timeout: 3000,
+});
+
+// ---------- C. 卡顿恢复：主线程停摆 6 秒，预排播完后恢复应沿用原时间轴 ----------
+// 用 1s 小节（预排窗口 ≈ 当前 + 2 小节 ≈ 2~3s），停摆 6s 必然耗尽全部预排。
+await page.evaluate(() => {
+  const range = document.querySelector('#durationRange');
+  range.value = '1';
+  range.dispatchEvent(new Event('input', { bubbles: true }));
+});
+await page.click('#playBtn');
+await page.waitForFunction(() => window.__polyrhythm.engine.isRunning() === true, null, {
+  timeout: 3000,
+});
+await page.waitForTimeout(400);
+
+const beforeFreeze = await page.evaluate(() => {
+  const v = window.__polyrhythm.engine.getView();
+  return { bar: v.currentBarIndex, start: v.barStart, dur: v.pattern.barDuration };
+});
+// 第 0 小节首拍 = 原时间轴锚点。
+const barZeroStart = beforeFreeze.start - beforeFreeze.bar * beforeFreeze.dur;
+
+// 主线程忙等 6 秒：模拟卡顿 / 长任务。期间音频时钟继续走，预排拍声播完。
+await page.evaluate((ms) => {
+  const t0 = performance.now();
+  while (performance.now() - t0 < ms) {
+    /* busy wait：模拟主线程停摆 */
+  }
+}, 6000);
+
+// 恢复后稍等排程跟上，再采样。
+await page.waitForTimeout(400);
+const afterFreeze = await page.evaluate(() => {
+  const v = window.__polyrhythm.engine.getView();
+  return {
+    bar: v.currentBarIndex,
+    start: v.barStart,
+    now: v.now,
+    dur: v.pattern.barDuration,
+    recoveries: window.__polyrhythm.engine.gapRecoveries,
+  };
+});
+
+check('卡顿触发了时间轴重建（gapRecoveries ≥ 1）', afterFreeze.recoveries >= 1, `recoveries=${afterFreeze.recoveries}`);
+// 原时间轴上当前应有的小节号：从第 0 小节首拍一路数到恢复后的时刻。
+const expectedBar = Math.floor((afterFreeze.now - barZeroStart) / afterFreeze.dur);
+check(
+  '恢复后小节号沿用原时间轴（不另起首拍）',
+  afterFreeze.bar === expectedBar,
+  `bar=${afterFreeze.bar} 期望=${expectedBar}`,
+);
+// 当前小节首拍仍落在原网格上，且当前小节确实包含当前时刻。
+const gridStart = barZeroStart + afterFreeze.bar * afterFreeze.dur;
+check(
+  '恢复后小节首拍对齐原网格且包含当前时刻',
+  Math.abs(afterFreeze.start - gridStart) < 0.001 &&
+    afterFreeze.start <= afterFreeze.now &&
+    afterFreeze.now < afterFreeze.start + afterFreeze.dur,
+  `start=${afterFreeze.start.toFixed(3)} grid=${gridStart.toFixed(3)} now=${afterFreeze.now.toFixed(3)}`,
+);
+
+// 恢复后两声部重新出声（未静音声部从原定下一拍接上）。
+const recoveredLevels = await page.evaluate(
+  () =>
+    new Promise((resolve) => {
+      let a = 0;
+      let b = 0;
+      const t0 = performance.now();
+      const id = setInterval(() => {
+        a = Math.max(a, window.__polyrhythm.output.getVoiceRms(0));
+        b = Math.max(b, window.__polyrhythm.output.getVoiceRms(1));
+        if (performance.now() - t0 > 1500) {
+          clearInterval(id);
+          resolve({ a, b });
+        }
+      }, 30);
+    }),
+);
+check(
+  '卡顿恢复后两声部恢复发声',
+  recoveredLevels.a > 0.03 && recoveredLevels.b > 0.03,
+  JSON.stringify(recoveredLevels),
+);
+await page.screenshot({ path: resolve(artifacts, 'freeze-recovery.png') });
 await page.click('#playBtn');
 await page.waitForFunction(() => window.__polyrhythm.engine.isRunning() === false, null, {
   timeout: 3000,
